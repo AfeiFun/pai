@@ -2,6 +2,25 @@
   "default": "deepseek",
   "models": {
     "deepseek": {
+      "name": "DeepSeek V4.1 Flash (opencode)",
+      "harness": "opencode",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "context": 1000000,
+      "note": "默认执行方：opencode run 无头跑（用 opencode 自己的登录态，不用 key）；代码 / 浏览器操作 / 查证类活；付费模型，并行别超 8 路"
+    },
+    "hydrogen": {
+      "name": "Gemini 4 Hydrogen High (agy)",
+      "harness": "agy",
+      "model": "gemini-4-hydrogen-high",
+      "note": "文案类活（App Store 文案 / 营销稿 / 本地化润色 / 长文写作）：agy -p 无头跑，用 agy 自己的登录态；档位写在模型 id 里（agy models 看全部）"
+    },
+    "hydrogen-xhigh": {
+      "name": "Gemini 4 Hydrogen XHigh (agy)",
+      "harness": "agy",
+      "model": "gemini-4-hydrogen-xhigh",
+      "note": "文案要求高、要多轮推敲时用；比 hydrogen 慢"
+    },
+    "deepseek-cc": {
       "name": "DeepSeek V4.1 Flash (Claude Code · opencode go)",
       "harness": "claude",
       "model": "deepseek-v4.1-flash",
@@ -12,7 +31,7 @@
         "User-Agent": "pai-run/1.0",
         "x-opencode-session": "pai-run"
       },
-      "note": "Claude Code 外壳走 opencode go 网关的 Anthropic /v1/messages（base_url 不带 /v1）；key 填 api_key 或 export OPENCODE_GO_API_KEY；付费模型，并行别超 8 路",
+      "note": "Claude Code 外壳走 opencode go 网关的 Anthropic /v1/messages（base_url 不带 /v1，CLI 自己拼）；key 填 api_key 或 export OPENCODE_GO_API_KEY；付费模型，并行别超 8 路",
       "api_key_env": "OPENCODE_GO_API_KEY"
     },
     "deepseek-dsh": {
@@ -25,7 +44,7 @@
       "context": 1000000,
       "api_key": "",
       "api_key_env": "OPENCODE_GO_API_KEY",
-      "note": "dsh 外壳（DeepSeek Harness 的 headless profile，无 TUI，右侧显示 --json 事件流）；每单经 --patch 注入 provider / model；key 填 api_key 或 export OPENCODE_GO_API_KEY"
+      "note": "dsh 外壳（DeepSeek Harness 的 headless profile，无 TUI，右侧显示 --json 事件流）；每单经 --patch 注入 provider / model，key 经 api_key_env 环境变量传入；key 填 api_key 或 export OPENCODE_GO_API_KEY；付费模型，并行别超 8 路"
     },
     "sonnet": {
       "name": "Claude Sonnet 5.5 1M (Claude Code)",

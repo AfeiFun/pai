@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# pai-run — run a delegated job on a pluggable executor model, visible in an Otty split pane.
+# pai-run — run a delegated job on a pluggable executor model (headless by default).
 #
 # Usage:
-#   pai-run --spec <path> [--cwd <dir>] [--model <alias>] [--timeout <sec>] [--final <path>]
-#   pai-run --wait <job.meta>      # keep waiting on a job (after a stall warning)
+#   pai-run --spec <path> [--cwd <dir>] [--model <alias>] [--timeout <sec>] [--final <path>] [--split]
+#   pai-run --wait <job.meta>      # keep waiting on a job (after a stall warning / timeout)
 #
-# Exit: 0 receipt succeeded · 1 receipt failed · 3 no visible Otty pane · 4 receipt unreadable /
-#       executor exited without receipt · 124 timeout · 125 stalled
+# Exit: 0 receipt succeeded · 1 receipt failed · 3 no visible Otty pane (--split only) ·
+#       4 receipt unreadable / executor exited without receipt · 124 timeout · 125 stalled
 #
 # Models: --model takes an alias from models.json (default: its "default" field).
 #   Config: $PAI_MODELS_JSON, default ~/.claude/skills/pai/models.json ("disabled": true hides an entry)
 #   "harness" picks the CLI shell that drives the model:
-#     "claude" (default) — Claude Code interactive TUI
-#     "dsh"              — DeepSeek Harness headless profile; its --json event stream is rendered live
+#     "opencode"         — `opencode run --format json` (model = provider/model, e.g. opencode-go/…)
+#     "agy"              — Antigravity CLI `agy -p --output-format stream-json` (Gemini etc.)
+#     "claude" (default) — Claude Code (interactive TUI with --split, print mode headless)
+#     "dsh"              — DeepSeek Harness headless profile (--json event stream)
+#   Event streams are rendered human-readable into VIEW_FILE (headless) or the pane (--split).
 #
 # Behavior:
-#   Must be called from inside an Otty pane (OTTY_PANE_ID set). Splits the caller's pane to the
-#   RIGHT (`otty pane split --direction right --no-focus`) and runs the executor there — left
-#   architect / right executor, same tab. Full output is captured to --final.
+#   Default: headless — the executor runs as a background process, nothing opens on screen;
+#   follow it with `tail -f <VIEW_FILE>`. With --split (or PAI_SPLIT=1), must be called from
+#   inside an Otty pane: splits the caller's pane to the RIGHT and runs the executor there.
+#   Full raw output is captured to --final either way.
 #
 # Env:
-#   PAI_STALL_SEC       — default 300: return 125 when the right pane's screen hasn't changed
-#                          (digits/spinners ignored) for this long and no receipt was written.
+#   PAI_STALL_SEC       — default 300: return 125 when the executor's output (pane screen with
+#                          --split, digits/spinners ignored) hasn't changed for this long and no
+#                          receipt was written.
+#   PAI_SPLIT           — 1 = same as --split.
 #   PAI_SPLIT_PERCENT   — default 50: the executor pane's share of the split.
 set -euo pipefail
 
@@ -31,9 +37,10 @@ MODEL_ALIAS=""
 TIMEOUT_SEC=1800
 FINAL=""
 TITLE=""
+SPLIT="${PAI_SPLIT:-0}"
 
 usage() {
-  sed -n '2,27p' "$0" | sed 's/^# \?//'
+  sed -n '2,31p' "$0" | sed 's/^# \?//'
   exit 2
 }
 
@@ -46,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --final) FINAL="${2:-}"; shift 2 ;;
     --title) TITLE="${2:-}"; shift 2 ;;
     --wait) WAIT_META="${2:-}"; shift 2 ;;
+    --split) SPLIT=1; shift ;;
     -h|--help) usage ;;
     *) echo "unknown arg: $1" >&2; usage ;;
   esac
@@ -86,18 +94,37 @@ t = re.sub(r"[^A-Za-z一-鿿]", "", sys.stdin.read())
 print(hashlib.md5(t.encode()).hexdigest() if t else "")' 2>/dev/null
 }
 
-wait_done() {  # $1=pane_id (optional — enables stall detection)
-  local pane="${1:-}" waited=0 fp="" last_fp="" still=0
+# Progress fingerprint: the pane's screen with --split; headless, the size of the raw stream +
+# rendered view (every event / tool call grows them).
+progress_fingerprint() {  # $1=pane_id or ""
+  if [[ -n "$1" ]]; then
+    pane_fingerprint "$1"
+  else
+    stat -f %z "$FINAL" "$VIEW_LOG" 2>/dev/null | tr '\n' ' '
+  fi
+}
+
+last_screen() {  # $1=pane_id or ""
+  if [[ -n "$1" ]]; then pane_text "$1"; else tail -60 "$VIEW_LOG" 2>/dev/null; fi
+}
+
+wait_done() {  # $1=pane_id ("" = headless)  $2=executor pid (headless)
+  local pane="${1:-}" pid="${2:-}" waited=0 fp="" last_fp="" still=0
   while [[ ! -f "$DONE" ]]; do
+    # headless runner killed / crashed before it could record its exit code
+    if [[ -n "$pid" && ! -f "$EXITED" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      sleep 2
+      [[ -f "$EXITED" ]] || echo "killed" >"$EXITED"
+    fi
     if [[ -s "$RECEIPT" ]]; then
       # executor finished (either way); the pane stays open (by design, for inspection)
       sleep 2   # let the capture flush its tail into FINAL
-      echo "INFO: receipt seen — pai job finished; pane left open for review" | tee -a "$FINAL" >&2
+      echo "INFO: receipt seen — pai job finished${pane:+; pane $pane left open for review}" | tee -a "$FINAL" >&2
       receipt_exit_code >"$DONE"
       return 0
     fi
     if [[ -f "$EXITED" ]]; then
-      # executor process ended (dsh headless always does; claude only on crash / quit) — give a
+      # executor process ended (headless CLIs always do; claude TUI only on crash / quit) — give a
       # late receipt a moment, then report the missing receipt instead of the CLI's exit code
       sleep 3
       [[ -s "$RECEIPT" ]] && continue
@@ -110,13 +137,13 @@ wait_done() {  # $1=pane_id (optional — enables stall detection)
       echo "124" >"$DONE"
       return 124
     fi
-    if [[ -n "$pane" ]] && (( waited % 15 == 0 )); then
-      fp="$(pane_fingerprint "$pane")"
+    if (( waited % 15 == 0 )); then
+      fp="$(progress_fingerprint "$pane")"
       if [[ -n "$fp" && "$fp" == "$last_fp" ]]; then still=$((still + 15)); else still=0; last_fp="$fp"; fi
       if (( still >= STALL_SEC )); then
-        echo "WARN: pane $pane screen unchanged for ${still}s and no receipt — executor looks stalled" | tee -a "$FINAL" >&2
-        echo "----- last screen (pane $pane) -----" >&2
-        pane_text "$pane" | grep -v '^[[:space:]]*$' | tail -25 >&2 || true
+        echo "WARN: ${pane:-headless} output unchanged for ${still}s and no receipt — executor looks stalled" | tee -a "$FINAL" >&2
+        echo "----- last screen (${pane:-$VIEW_LOG}) -----" >&2
+        last_screen "$pane" | grep -v '^[[:space:]]*$' | tail -25 >&2 || true
         echo "-----  still working? keep waiting: pai-run --wait $META  -----" >&2
         echo "125" >"$DONE"
         return 125
@@ -205,6 +232,36 @@ elif meta.get("harness") == "dsh":
                     obs["model"] = ",".join(sorted(f"{p}/{m}" for p, m in pairs))
             except Exception:
                 pass
+elif meta.get("harness") == "opencode":
+    # json events carry "sessionID"; opencode's sqlite store records the model of every reply
+    sid = re.search(r'"sessionID":"(ses_[^"]+)"', t)
+    if sid:
+        obs["session"] = sid.group(1)
+        try:
+            import sqlite3
+            db = sqlite3.connect(f"file:{os.path.expanduser('~/.local/share/opencode/opencode.db')}?mode=ro", uri=True, timeout=5)
+            rows = db.execute("select data from session_message where session_id = ?", (sid.group(1),)).fetchall()
+            pairs = set()
+            for (data,) in rows:
+                mdl = (json.loads(data).get("model") or {})
+                if mdl.get("id"):
+                    pairs.add(f"{mdl.get('providerID', '?')}/{mdl['id']}" + (f"#{mdl['variant']}" if mdl.get("variant") not in (None, "default") else ""))
+            if pairs:
+                obs["model"] = ",".join(sorted(pairs))
+        except Exception:
+            pass
+elif meta.get("harness") == "agy":
+    # stream-json starts with {"event":"init","init":{"model":...}}; result carries the status
+    for line in t.splitlines():
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if e.get("event") == "init":
+            obs["model"] = (e.get("init") or {}).get("model", "?")
+            obs["conversation"] = e.get("conversation_id", "?")
+        elif e.get("event") == "result":
+            obs["status"] = (e.get("result") or {}).get("status", "?")
 print("OBSERVED " + (" ".join(f"{k}={v}" for k, v in obs.items()) if obs else "(not reported by CLI)"))
 PY
 }
@@ -215,13 +272,14 @@ if [[ -n "${WAIT_META:-}" ]]; then
   META="$WAIT_META"
   meta_get() { grep -m1 "^$1=" "$META" | cut -d= -f2-; }
   FINAL="$(meta_get final)"; DONE="$(meta_get done)"; RECEIPT="$(meta_get receipt)"; EXITED="$(meta_get exited)"
-  pane="$(meta_get pane_id)"
+  VIEW_LOG="$(meta_get view)"
+  pane="$(meta_get pane_id)"; pid="$(meta_get pid)"
   rm -f "$DONE"
-  wait_done "$pane" || true
+  wait_done "$pane" "$pid" || true
   ec="$(cat "$DONE" 2>/dev/null || echo 1)"
   report_job
   echo "FINAL_FILE=$FINAL"
-  echo "PANE_ID=$pane"
+  if [[ -n "$pane" ]]; then echo "PANE_ID=$pane"; else echo "VIEW_FILE=$VIEW_LOG"; echo "PID=$pid"; fi
   echo "META=$META"
   exit "$ec"
 fi
@@ -263,8 +321,8 @@ def write_private(path, text):
 
 m = models[alias]
 harness = m.get("harness", "claude")
-if harness not in ("claude", "dsh"):
-    sys.exit(f"ERROR: model alias '{alias}' has unsupported harness '{harness}' (only claude / dsh)")
+if harness not in ("claude", "dsh", "opencode", "agy"):
+    sys.exit(f"ERROR: model alias '{alias}' has unsupported harness '{harness}' (only opencode / agy / claude / dsh)")
 # key: the api_key field, else the env var named by "api_key_env" (keeps keys out of the file)
 api_key = m.get("api_key") or (os.environ.get(m["api_key_env"], "") if m.get("api_key_env") else "")
 conf = None
@@ -302,10 +360,22 @@ elif harness == "dsh":
     ]
 if conf is not None:
     write_private(conf_path, json.dumps(conf, ensure_ascii=False, indent=2))
-cli_model = f"{m['provider']}/{m['model']}" if harness == "dsh" else m["model"]
+# opencode / agy use their own login state, no per-job config; opencode's model is
+# "provider/model" plus an optional "#variant", agy's model id already names the effort tier
+if harness == "dsh":
+    cli_model = f"{m['provider']}/{m['model']}"
+elif harness == "opencode":
+    cli_model = m["model"] + (f"#{m['variant']}" if m.get("variant") else "")
+else:
+    cli_model = m["model"]
 effort = m.get("effort") or ("high" if harness == "claude" else "-")   # claude: high, not xhigh
 context = str(m["context"]) if m.get("context") else "-"
-gateway = re.sub(r"^https?://([^/]+).*$", r"\1", m["base_url"]) if m.get("base_url") else (m.get("provider") or "-")
+if m.get("base_url"):
+    gateway = re.sub(r"^https?://([^/]+).*$", r"\1", m["base_url"])
+elif harness == "opencode":
+    gateway = m["model"].split("/")[0]
+else:
+    gateway = m.get("provider") or ("antigravity" if harness == "agy" else "-")
 # tab-separated: "bin" may contain spaces (/Applications/DeepSeek Harness.app/…)
 print("\t".join([alias, harness, cli_model, conf_path if conf is not None else "-", m.get("bin") or "-",
                  effort, context, gateway, m.get("profile") or "headless", key_env]))
@@ -330,6 +400,7 @@ DONE="$JOBS_DIR/$STAMP.done"
 EXITED="$JOBS_DIR/$STAMP.exited"
 RUNNER="$JOBS_DIR/$STAMP.run.sh"
 VIEWER="$JOBS_DIR/$STAMP.view.py"
+VIEW_LOG="$JOBS_DIR/$STAMP.view.log"
 META="$JOBS_DIR/$STAMP.meta"
 RECEIPT="$JOBS_DIR/$STAMP.receipt.json"
 SPEC_RUN="$JOBS_DIR/$STAMP.spec"
@@ -342,9 +413,22 @@ rm -f "$DONE" "$EXITED" "$RECEIPT"
 # the executor writes a receipt JSON as its last step — on success AND on failure — and the
 # waiter treats it as done (the pane is left open for inspection / follow-up questions).
 cat "$SPEC" >"$SPEC_RUN"
+# Browser work goes through ego-browser when it's installed (it can use the user's logged-in sites)
+BROWSER_HINT=""
+if command -v ego-browser >/dev/null 2>&1; then
+  BROWSER_HINT="- 要操作浏览器（打开网页、点按钮、填表、截图、抓页面数据、用已登录的站点）：用 \`ego-browser\` 命令，先跑 \`ego-browser skill\` 读完用法再照做
+"
+fi
 cat >>"$SPEC_RUN" <<EOF
 
 ---
+【执行效率 · 少来回】
+- 相互独立的读取 / 搜索 / 只读命令放在**同一条消息里并发发出**，不要一个一个串行查
+- 同一文件的多处修改尽量合并成一次编辑；能一条 Bash 串起来的只读查询不要拆成多次
+- 编译 / 测试 / 模拟器这类慢操作：**改完一批再跑**，不要每改一处就 build；有增量编译就走增量（如固定 \`-derivedDataPath\`）；等 App 启动 / 状态就绪用轮询判断，不要 \`sleep\` 硬等
+- 中途失败只重跑失败的那部分（单个测试 / 单个 target），全量只在最后验证时跑一次
+$BROWSER_HINT- 没有人会回答你的提问：拿不准就按最合理的方案往下做，在回执 summary 里写明你做的取舍
+
 【自动化完成回执 · 必须执行 · 不可省略】
 结束时（无论成功、失败、做不下去还是放弃）**必须且只能写一次**回执文件：
 $RECEIPT
@@ -359,34 +443,96 @@ if [[ -z "$TITLE" ]]; then
   TITLE="pai · $MODEL_ALIAS · $(basename "$CWD") · $STAMP"
 fi
 
-# Interactive TUI takes the prompt as argv (ARG_MAX ~256KB on macOS, keep headroom); huge specs
-# run Claude Code in print mode instead. dsh reads the spec from stdin, so it has no limit.
+# Prompt goes in argv (ARG_MAX ~256KB on macOS, keep headroom): huge specs run Claude Code in
+# print mode, and opencode / agy get a short prompt pointing at the spec file instead.
+# dsh reads the spec from stdin, so it has no limit. Headless claude always runs in print mode.
 SPEC_BYTES=$(wc -c <"$SPEC_RUN" | tr -d ' ')
 MAX_INTERACTIVE_SPEC=180000
 MODE="tui"
-if [[ "$HARNESS" == "dsh" ]]; then
+if [[ "$HARNESS" != "claude" ]]; then
   MODE="stream"
+elif [[ "$SPLIT" != "1" ]]; then
+  MODE="print"
 elif (( SPEC_BYTES > MAX_INTERACTIVE_SPEC )); then
   echo "WARN: spec is ${SPEC_BYTES}B (>${MAX_INTERACTIVE_SPEC}); interactive TUI argv too large — print mode" | tee -a "$FINAL" >&2
   MODE="print"
 fi
+LAYOUT="headless"
+[[ "$SPLIT" == "1" ]] && LAYOUT="otty-split"
 
-# Renders dsh's --json event stream for the human in the pane; raw events go to FINAL.
+# Renders the dsh / opencode / agy JSON event stream for a human (pane with --split, VIEW_LOG
+# headless); raw events go to FINAL.
 cat >"$VIEWER" <<'PY'
 import json, sys
 raw = open(sys.argv[1], "a", encoding="utf-8")
-DIM, BOLD, CYAN, GREEN, RED, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[32m", "\033[31m", "\033[0m"
+color = sys.stdout.isatty()
+DIM, BOLD, CYAN, GREEN, RED, RESET = ("\033[2m", "\033[1m", "\033[36m", "\033[32m", "\033[31m", "\033[0m") if color else ("",) * 6
 def clip(s, n):
     s = str(s).rstrip()
     return s if len(s) <= n else s[:n] + " …"
+def tool_arg(inp):
+    inp = inp or {}
+    for k in ("command", "CommandLine", "path", "file_path", "filePath", "Path", "AbsolutePath", "TargetFile", "pattern", "Query", "url", "Url"):
+        if inp.get(k):
+            return inp[k]
+    return json.dumps(inp, ensure_ascii=False)
+def show_result(ok, res):
+    res = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+    lines = (res or "").strip().splitlines()
+    head = "\n    ".join(clip(l, 200) for l in lines[:6])
+    more = f"\n    {DIM}… +{len(lines) - 6} lines{RESET}" if len(lines) > 6 else ""
+    print(f"  {GREEN if ok else RED}⎿{RESET} {head}{more}")
+agy_text = False   # agy streams text deltas; break the line once a step ends
 for line in sys.stdin:
     raw.write(line); raw.flush()
     try:
         e = json.loads(line)
     except Exception:
         print(line, end="", flush=True); continue
+    if not isinstance(e, dict):
+        print(line, end="", flush=True); continue
     t = e.get("type")
-    if t == "session":
+    ev = e.get("event")
+    # ---- agy (stream-json) ----
+    if ev == "init":
+        i = e.get("init") or {}
+        print(f"{DIM}agy {i.get('model')}  ·  {i.get('cwd')}  ·  {e.get('conversation_id')}{RESET}")
+    elif ev == "step_update":
+        s = e.get("step_update") or {}
+        if s.get("step_type") == "agent_response":
+            if s.get("text_delta"):
+                print(s["text_delta"], end="", flush=True); agy_text = True
+            if s.get("state") == "DONE" and agy_text:
+                print(); agy_text = False
+        elif s.get("step_type") == "tool":
+            ti = s.get("tool_info") or {}
+            if s.get("state") == "ACTIVE":
+                print(f"\n{CYAN}⏺ {ti.get('name') or s.get('tool_name')}{RESET} {clip(tool_arg(ti.get('parameters')), 300)}")
+            elif s.get("state") in ("DONE", "ERROR", "FAILED", "CANCELLED"):
+                show_result(s.get("state") == "DONE", ti.get("output") or s.get("state"))
+    elif ev == "result":
+        r = e.get("result") or {}
+        print(f"\n{BOLD}──── result {r.get('status')} · {r.get('duration_seconds')}s ────{RESET}\n{r.get('response', '')}")
+    elif ev:
+        print(f"{DIM}[{ev}] {clip(json.dumps(e, ensure_ascii=False), 300)}{RESET}")
+    # ---- opencode (run --format json) ----
+    elif t == "tool_use":
+        p = e.get("part") or {}
+        st = p.get("state") or {}
+        print(f"\n{CYAN}⏺ {p.get('tool')}{RESET} {clip(tool_arg(st.get('input')), 300)}")
+        show_result(st.get("status") == "completed", st.get("output") or st.get("error") or st.get("status"))
+    elif t == "text" and isinstance(e.get("part"), dict):
+        print(f"\n{e['part'].get('text', '')}")
+    elif t == "step_finish":
+        p = e.get("part") or {}
+        tk = p.get("tokens") or {}
+        print(f"{DIM}  · {p.get('reason')} · tokens in {tk.get('input')} out {tk.get('output')} cache {(tk.get('cache') or {}).get('read')}{RESET}")
+    elif t == "step_start":
+        pass
+    elif t == "error":
+        print(f"{RED}[error] {clip(json.dumps(e.get('error') or e, ensure_ascii=False), 600)}{RESET}")
+    # ---- dsh (--json) ----
+    elif t == "session":
         print(f"{DIM}session {e.get('sessionId')}  ·  {e.get('cwd')}{RESET}")
     elif t == "tool_call":
         inp = e.get("input") or {}
@@ -418,18 +564,19 @@ for line in sys.stdin:
     sys.stdout.flush()
 PY
 
-# Runner, typed into the new Otty pane's shell (the pane outlives it, left open for review).
+# Runner: the Otty pane's command with --split (the pane outlives it, left open for review),
+# else a background process whose stdout is VIEW_LOG.
 cat >"$RUNNER" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
-printf '\\033]0;%s\\007' $(printf %q "$TITLE")
+[[ -t 1 ]] && printf '\\033]0;%s\\007' $(printf %q "$TITLE")
 echo "=== pai-run ==="
 echo "title: $(printf %q "$TITLE")"
 echo "cwd:   $(printf %q "$CWD")"
 echo "spec:  $(printf %q "$SPEC")"
 echo "model: $(printf %q "$MODEL_ALIAS") → $(printf %q "$HARNESS") · $(printf %q "$MODEL")"
 echo "final: $(printf %q "$FINAL")"
-echo "mode:  $MODE"
+echo "mode:  $MODE · $LAYOUT"
 echo "started: \$(date -Iseconds)"
 echo "===================="
 echo ""
@@ -439,7 +586,21 @@ BIN=$(printf %q "$HARNESS_BIN")
 CONF=$(printf %q "$HARNESS_CONF")
 SPEC_RUN=$(printf %q "$SPEC_RUN")
 FINAL=$(printf %q "$FINAL")
-if [[ $(printf %q "$HARNESS") == "claude" ]]; then
+VIEWER=$(printf %q "$VIEWER")
+PROMPT="\$(cat "\$SPEC_RUN")"
+if (( $SPEC_BYTES > $MAX_INTERACTIVE_SPEC )); then
+  PROMPT="本任务的完整说明在文件 \$SPEC_RUN 里（太长放不进命令行）。先完整读完这个文件，再严格照它执行，包括末尾的回执要求。"
+fi
+if [[ $(printf %q "$HARNESS") == "opencode" ]]; then
+  "\$BIN" run --model $(printf %q "$MODEL") --auto --format json --title $(printf %q "$TITLE") "\$PROMPT" </dev/null 2>&1 \\
+    | python3 -I -u "\$VIEWER" "\$FINAL"
+  ec=\${PIPESTATUS[0]}
+elif [[ $(printf %q "$HARNESS") == "agy" ]]; then
+  AGY_CMD=("\$BIN" --model $(printf %q "$MODEL") --dangerously-skip-permissions --output-format stream-json)
+  [[ $(printf %q "$EFFORT") != "-" ]] && AGY_CMD+=(--effort $(printf %q "$EFFORT"))
+  "\${AGY_CMD[@]}" -p "\$PROMPT" </dev/null 2>&1 | python3 -I -u "\$VIEWER" "\$FINAL"
+  ec=\${PIPESTATUS[0]}
+elif [[ $(printf %q "$HARNESS") == "claude" ]]; then
   # Fresh top-level Claude Code session: drop any inherited Claude Code env (nested-session guard,
   # messaging socket, session id) so it doesn't attach to / get mistaken for the architect.
   unset CLAUDECODE \$(compgen -e | grep '^CLAUDE_')
@@ -453,7 +614,7 @@ if [[ $(printf %q "$HARNESS") == "claude" ]]; then
     script -q "\$FINAL" "\${TUI_CMD[@]}" "\$(cat "\$SPEC_RUN")"
     ec=\$?
   else
-    "\${TUI_CMD[@]}" -p "\$(cat "\$SPEC_RUN")" 2>&1 | tee "\$FINAL"
+    "\${TUI_CMD[@]}" -p "\$PROMPT" </dev/null 2>&1 | tee "\$FINAL"
     ec=\${PIPESTATUS[0]}
   fi
 else
@@ -463,7 +624,7 @@ else
     rm -f "\$KEY_FILE"
   fi
   "\$BIN" --profile $(printf %q "$DSH_PROFILE") --patch "\$CONF" --json - <"\$SPEC_RUN" 2>&1 \\
-    | python3 -I -u $(printf %q "$VIEWER") "\$FINAL"
+    | python3 -I -u "\$VIEWER" "\$FINAL"
   ec=\${PIPESTATUS[0]}
 fi
 echo "" | tee -a "\$FINAL"
@@ -491,7 +652,29 @@ chmod +x "$RUNNER"
   echo "spec_bytes=$SPEC_BYTES"
   echo "receipt=$RECEIPT"
   echo "spec_run=$SPEC_RUN"
+  echo "layout=$LAYOUT"
+  echo "view=$VIEW_LOG"
 } >"$META"
+
+if [[ "$LAYOUT" == "headless" ]]; then
+  # Detached background run: survives this script, nothing opens on screen.
+  : >"$VIEW_LOG"
+  nohup bash "$RUNNER" >"$VIEW_LOG" 2>&1 </dev/null &
+  PID=$!
+  disown "$PID" 2>/dev/null || true
+  echo "pid=$PID" >>"$META"
+  echo "INFO: $MODEL_ALIAS 后台运行 pid $PID — 进度: tail -f $VIEW_LOG" | tee -a "$FINAL" >&2
+  wait_done "" "$PID" || true
+  ec="$(cat "$DONE" 2>/dev/null || echo 1)"
+  report_job
+  echo "FINAL_FILE=$FINAL"
+  echo "VIEW_FILE=$VIEW_LOG"
+  echo "MODE=$MODE"
+  echo "LAYOUT=headless"
+  echo "PID=$PID"
+  echo "META=$META"
+  exit "$ec"
+fi
 
 no_visible_pane() {
   rm -f "$KEY_FILE"
